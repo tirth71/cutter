@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hotfix Cutter – Design to ESP32</title>
+<style>
+:root{--bg:#f3f1ee;--p:#fff;--ink:#1c2321;--mute:#5d6a66;--line:#d9d6d0;--ac:#1f7a55;--red:#d6403f}
+@media(prefers-color-scheme:dark){:root{--bg:#121715;--p:#1b221f;--ink:#e8eeeb;--mute:#9aa8a3;--line:#2e3834;--ac:#4cc38a;--red:#ff6b69}}
+*{box-sizing:border-box}
+body{margin:0;padding:12px;max-width:760px;margin:auto;background:var(--bg);color:var(--ink);font-family:system-ui,Segoe UI,Roboto,sans-serif}
+h1{font-size:1.2rem;margin:4px 0}
+.sub{color:var(--mute);font-size:.85rem;margin:0 0 10px}
+.card{background:var(--p);border:1px solid var(--line);border-radius:12px;padding:12px;margin:10px 0}
+.card h2{font-size:1rem;margin:0 0 8px}
+.g{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.w{grid-column:1/-1}
+label{display:block;font-size:.8rem;font-weight:600;margin:4px 0 3px}
+input,select,button{font:inherit;width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)}
+input[type=range]{padding:0}
+button{background:var(--p);cursor:pointer;font-weight:600;min-height:44px}
+button.pri{background:var(--ac);color:#fff;border-color:var(--ac)}
+button.on{outline:2px solid var(--ac)}
+button:disabled{opacity:.45;cursor:not-allowed}
+canvas{display:block;width:100%;height:auto;margin-top:8px;border:1px dashed var(--line);border-radius:8px;touch-action:none;background:var(--bg)}
+#msg,#rep{margin-top:8px;padding:9px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:.85rem;white-space:pre-wrap;overflow-wrap:anywhere}
+.warn{font-size:.8rem;color:var(--mute);line-height:1.4;margin-top:6px}
+@media(max-width:420px){.g{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<h1>Hotfix Cutter – Design to ESP32-S3</h1>
+<p class="sub">Load design → Detect → Generate safe rectangles → Send to machine. Test with a pen first, no blade.</p>
+
+<div class="card">
+  <h2>1. Design and sheet</h2>
+  <div class="g">
+    <div class="w"><label for="file">Choose design image (JPG / PNG, camera or gallery)</label>
+      <input id="file" type="file" accept="image/*"></div>
+    <div><label for="sw">Sheet width</label>
+      <select id="sw"><option value="330.2">13 inch (330.2 mm)</option><option value="406.4">16 inch (406.4 mm)</option></select></div>
+    <div><label for="sl">Sheet length (mm)</label><input id="sl" type="number" min="10" value="300"></div>
+    <div><label for="mode">Cutting mode</label>
+      <select id="mode"><option value="butta">Butta (one rectangle per motif)</option><option value="patta">Patta (long strips)</option></select></div>
+    <div><label for="crop">Ignore top of image (%) – removes header text</label><input id="crop" type="number" min="0" max="60" value="0"></div>
+    <div><label for="sens">Detection sensitivity</label><input id="sens" type="range" min="15" max="95" value="55"></div>
+    <div><label for="rad">Motif grouping radius (px)</label><input id="rad" type="range" min="1" max="16" value="4"></div>
+  </div>
+  <p class="warn">The image is assumed to be the full sheet (top-left of the image = machine home). Crop your photo to the sheet edges first.</p>
+</div>
+
+<div class="card">
+  <h2>2. Detect and adjust</h2>
+  <div class="g">
+    <button id="det" class="pri w">2. Detect designs</button>
+    <button id="man" class="w">Manual selection: OFF (tap to turn on)</button>
+    <button id="undo">Undo last box</button>
+    <button id="clr">Clear all boxes</button>
+  </div>
+  <p class="warn">Manual selection: drag a rectangle around each complete motif or strip. Keep every stone inside.</p>
+  <canvas id="cv" width="300" height="200"></canvas>
+</div>
+
+<div class="card">
+  <h2>3. Safe cutting rectangles</h2>
+  <div class="g">
+    <div><label for="gap">Safety gap outside selection (mm)</label><input id="gap" type="number" min="0.5" max="20" step="0.5" value="1"></div>
+    <div><label for="kerf">Blade kerf allowance (mm)</label><input id="kerf" type="number" min="0" max="5" step="0.1" value="0.1"></div>
+    <button id="gen" class="pri w">3. Generate safe rectangles</button>
+    <button id="exp" disabled>Export SVG</button>
+    <button id="clr2">Clear rectangles</button>
+  </div>
+  <div id="rep">No rectangles yet.</div>
+  <p class="warn">Green = passed check. Red = crosses sheet edge or overlaps a neighbour; red ones are NOT sent.</p>
+</div>
+
+<div class="card">
+  <h2>4. Send to ESP32-S3</h2>
+  <div class="g">
+    <div class="w"><label for="url">Machine address</label>
+      <input id="url" type="url" value="http://192.168.4.1/api/design/upload"></div>
+    <button id="test">Test connection</button>
+    <button id="send" class="pri" disabled>4. Send to machine</button>
+  </div>
+  <p class="warn">First join Wi-Fi <b>HotfixCutter</b> (password <b>cutter1234</b>). Open this file from your phone/PC storage (not an https website). After "OK", open <b>192.168.4.1</b>, press HOME, then START.</p>
+  <div id="msg">Waiting for an image.</div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+const cv=$('cv'),cx=cv.getContext('2d',{willReadFrequently:true});
+let img=null,boxes=[],rects=[],manual=false,drag=null,pid=null;
+const sheetW=()=>+$('sw').value, sheetL=()=>+$('sl').value;
+const say=t=>$('msg').textContent=t;
+
+$('file').onchange=e=>{
+  const f=e.target.files[0]; if(!f)return;
+  const r=new FileReader();
+  r.onload=()=>{const i=new Image();
+    i.onload=()=>{img=i;boxes=[];rects=[];
+      const s=Math.min(1,900/i.width,1100/i.height);
+      cv.width=Math.round(i.width*s);cv.height=Math.round(i.height*s);
+      draw();say('Image loaded. Press "2. Detect designs".');};
+    i.src=r.result;};
+  r.readAsDataURL(f);
+};
+
+function draw(){
+  if(!img)return;
+  cx.clearRect(0,0,cv.width,cv.height);
+  cx.drawImage(img,0,0,cv.width,cv.height);
+  cx.lineWidth=2;
+  if(!rects.length) boxes.forEach((b,i)=>{cx.strokeStyle='#1459d9';cx.strokeRect(b.x,b.y,b.w,b.h);
+    cx.fillStyle='#1459d9';cx.font='bold 12px sans-serif';cx.fillText(i+1,b.x+2,Math.max(12,b.y-3));});
+  const sx=cv.width/sheetW(),sy=cv.height/sheetL();
+  rects.forEach((r,i)=>{cx.strokeStyle=cx.fillStyle=r.safe?'#079455':'#dc2626';
+    cx.strokeRect(r.x*sx,r.y*sy,r.w*sx,r.h*sy);cx.font='bold 12px sans-serif';
+    cx.fillText((r.safe?'✓ ':'× ')+(i+1),r.x*sx+2,Math.max(12,r.y*sy-3));});
+  if(drag){cx.strokeStyle='#1459d9';cx.setLineDash([6,4]);cx.strokeRect(drag.x,drag.y,drag.w,drag.h);cx.setLineDash([]);}
+}
+
+function dil(m,w,h,r){
+  const a=new Uint8Array(w*h),o=new Uint8Array(w*h);
+  for(let y=0;y<h;y++){let l=-1e9;
+    for(let x=0;x<w;x++){if(m[y*w+x])l=x;if(x-l<=r)a[y*w+x]=1;}
+    l=1e9;for(let x=w-1;x>=0;x--){if(m[y*w+x])l=x;if(l-x<=r)a[y*w+x]=1;}}
+  for(let x=0;x<w;x++){let l=-1e9;
+    for(let y=0;y<h;y++){if(a[y*w+x])l=y;if(y-l<=r)o[y*w+x]=1;}
+    l=1e9;for(let y=h-1;y>=0;y--){if(a[y*w+x])l=y;if(l-y<=r)o[y*w+x]=1;}}
+  return o;
+}
+function butta(m,w,h){
+  const g=dil(m,w,h,+$('rad').value),seen=new Uint8Array(w*h),st=new Int32Array(w*h),out=[];
+  for(let i=0;i<w*h;i++){
+    if(!g[i]||seen[i])continue;
+    let n=0,x0=w,y0=h,x1=0,y1=0,area=0;st[n++]=i;seen[i]=1;
+    while(n){const q=st[--n],x=q%w,y=(q/w)|0;area++;
+      if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;
+      if(x>0&&g[q-1]&&!seen[q-1]){seen[q-1]=1;st[n++]=q-1;}
+      if(x<w-1&&g[q+1]&&!seen[q+1]){seen[q+1]=1;st[n++]=q+1;}
+      if(y>0&&g[q-w]&&!seen[q-w]){seen[q-w]=1;st[n++]=q-w;}
+      if(y<h-1&&g[q+w]&&!seen[q+w]){seen[q+w]=1;st[n++]=q+w;}}
+    const bw=x1-x0+1,bh=y1-y0+1;
+    if(area>40&&bw>6&&bh>6)out.push({x:x0,y:y0,w:bw,h:bh});
+  }
+  return out.sort((a,b)=>a.y-b.y||a.x-b.x);
+}
+function patta(m,w,h,top){
+  const col=new Float32Array(w);
+  for(let x=0;x<w;x++){let n=0;for(let y=top;y<h;y++)n+=m[y*w+x];col[x]=n;}
+  let mx=0;for(const v of col)if(v>mx)mx=v;
+  const out=[];let x=0;
+  while(x<w){
+    if(col[x]<=mx*.12){x++;continue;}
+    const a=x;while(x<w&&col[x]>mx*.12)x++;
+    if(x-a<3)continue;
+    let y0=h,y1=0;
+    for(let xx=a;xx<x;xx++)for(let y=top;y<h;y++)if(m[y*w+xx]){if(y<y0)y0=y;if(y>y1)y1=y;}
+    if(y1>y0)out.push({x:a,y:y0,w:x-a,h:y1-y0+1});
+  }
+  return out;
+}
+$('det').onclick=()=>{
+  if(!img){say('Load an image first.');return;}
+  const w=cv.width,h=cv.height;
+  cx.drawImage(img,0,0,w,h);
+  const d=cx.getImageData(0,0,w,h).data,sens=+$('sens').value;
+  const top=Math.round(h*(+$('crop').value)/100),m=new Uint8Array(w*h);
+  for(let y=top;y<h;y++)for(let x=0;x<w;x++){
+    const p=(y*w+x)*4,r=d[p],g=d[p+1],b=d[p+2],br=(r+g+b)/3,sat=Math.max(r,g,b)-Math.min(r,g,b);
+    if(br<238-sens*.22||(sat>Math.max(13,55-sens*.38)&&br<252))m[y*w+x]=1;
+  }
+  boxes=$('mode').value==='patta'?patta(m,w,h,top):butta(m,w,h);
+  rects=[];$('exp').disabled=true;$('send').disabled=true;draw();
+  say(boxes.length+' area(s) found. Add/remove boxes manually if needed, then press 3.');
+};
+
+// manual boxes
+$('man').onclick=()=>{
+  if(!img){say('Load an image first.');return;}
+  manual=!manual;$('man').classList.toggle('on',manual);
+  $('man').textContent='Manual selection: '+(manual?'ON (drag on the image)':'OFF (tap to turn on)');
+};
+$('undo').onclick=()=>{boxes.pop();rects=[];draw();};
+$('clr').onclick=()=>{boxes=[];rects=[];$('send').disabled=$('exp').disabled=true;draw();};
+$('clr2').onclick=()=>{rects=[];$('send').disabled=$('exp').disabled=true;$('rep').textContent='No rectangles yet.';draw();};
+function pt(e){
+  const r=cv.getBoundingClientRect(),k=cv.width/r.width;
+  return {x:Math.max(0,Math.min(cv.width,(e.clientX-r.left)*k)),y:Math.max(0,Math.min(cv.height,(e.clientY-r.top)*k))};
+}
+cv.addEventListener('pointerdown',e=>{
+  if(!manual||!img)return;e.preventDefault();
+  const p=pt(e);drag={sx:p.x,sy:p.y,x:p.x,y:p.y,w:0,h:0};pid=e.pointerId;cv.setPointerCapture(pid);
+});
+cv.addEventListener('pointermove',e=>{
+  if(!drag||e.pointerId!==pid)return;
+  const p=pt(e);drag.x=Math.min(drag.sx,p.x);drag.y=Math.min(drag.sy,p.y);
+  drag.w=Math.abs(p.x-drag.sx);drag.h=Math.abs(p.y-drag.sy);draw();
+});
+function endDrag(e){
+  if(!drag||e.pointerId!==pid)return;
+  if(drag.w>=8&&drag.h>=8){boxes.push({x:drag.x,y:drag.y,w:drag.w,h:drag.h});rects=[];
+    say(boxes.length+' box(es). Press 3 when all designs are boxed.');}
+  drag=null;pid=null;draw();
+}
+cv.addEventListener('pointerup',endDrag);
+cv.addEventListener('pointercancel',endDrag);
+
+// safe rectangles (millimetres, origin = top-left of sheet = machine home)
+$('gen').onclick=()=>{
+  if(!boxes.length){say('No areas. Detect or draw boxes first.');return;}
+  const W=sheetW(),L=sheetL(),sx=cv.width/W,sy=cv.height/L,pad=(+$('gap').value)+(+$('kerf').value)/2;
+  rects=boxes.map(b=>({x:b.x/sx-pad,y:b.y/sy-pad,w:b.w/sx+2*pad,h:b.h/sy+2*pad,safe:true,why:''}));
+  rects.sort((a,b)=>a.y-b.y||a.x-b.x);
+  rects.forEach(r=>{if(r.x<0||r.y<0||r.x+r.w>W||r.y+r.h>L){r.safe=false;r.why='crosses sheet edge';}});
+  for(let i=0;i<rects.length;i++)for(let j=i+1;j<rects.length;j++){
+    const a=rects[i],b=rects[j];
+    if(a.x<b.x+b.w&&a.x+a.w>b.x&&a.y<b.y+b.h&&a.y+a.h>b.y){a.safe=b.safe=false;a.why=b.why='overlaps neighbour';}
+  }
+  const ok=rects.filter(r=>r.safe).length;
+  $('exp').disabled=$('send').disabled=!ok;
+  $('rep').textContent='Sheet '+W+' x '+L+' mm\nRectangles: '+rects.length+'\nSafe: '+ok+'\nBlocked: '+(rects.length-ok)+
+    (rects.length-ok?'\nReasons: '+[...new Set(rects.filter(r=>!r.safe).map(r=>r.why))].join('; '):'')+
+    '\n\nCheck every green box visually before sending.';
+  draw();
+};
+$('exp').onclick=()=>{
+  const W=sheetW(),L=sheetL();
+  const body=rects.filter(r=>r.safe).map(r=>`<rect x="${r.x.toFixed(2)}" y="${r.y.toFixed(2)}" width="${r.w.toFixed(2)}" height="${r.h.toFixed(2)}"/>`).join('\n');
+  const svg=`<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="${W}mm" height="${L}mm" viewBox="0 0 ${W} ${L}">\n<g fill="none" stroke="#000" stroke-width="0.1">\n${body}\n</g>\n</svg>`;
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([svg],{type:'image/svg+xml'}));
+  a.download='hotfix_cut_paths.svg';document.body.appendChild(a);a.click();a.remove();
+};
+
+// ESP32 link
+$('test').onclick=async()=>{
+  const u=$('url').value.trim().replace('/api/design/upload','/api/status');
+  try{await fetch(u,{mode:'no-cors'});say('Machine reachable at '+u+' (OK).');}
+  catch(e){say('Cannot reach the machine. Join Wi-Fi "HotfixCutter" and check the address.');}
+};
+$('send').onclick=async()=>{
+  const ok=rects.filter(r=>r.safe);
+  if(!ok.length){say('No safe rectangles to send.');return;}
+  const body=ok.map(r=>[r.x,r.y,r.w,r.h].map(v=>v.toFixed(2)).join(' ')).join('\n');
+  try{
+    say('Sending '+ok.length+' rectangles...');
+    const res=await fetch($('url').value.trim(),{method:'POST',headers:{'Content-Type':'text/plain'},body});
+    say('Machine replied: '+await res.text());
+  }catch(e){say('Could not reach the machine. Join Wi-Fi "HotfixCutter" (password cutter1234), open this file from local storage, and check the address.');}
+};
+['sw','sl'].forEach(id=>$(id).onchange=()=>{rects=[];$('send').disabled=$('exp').disabled=true;draw();});
+</script>
+</body>
+</html>
